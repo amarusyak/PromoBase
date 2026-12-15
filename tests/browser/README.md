@@ -11,6 +11,7 @@ These checks drive the built extension in a real, headed Chrome, the way a perso
 | `unreadable.browser.mjs`    | Saved codes that cannot be read: the copy, nothing changed (D-042, D-124)                                                                                                                                 |
 | `incognito.browser.mjs`     | PromoBase allowed in Incognito (D-123)                                                                                                                                                                    |
 | `accessibility.browser.mjs` | axe-core in the main states, light and dark, and the popup's 600px limit (D-115, D-095)                                                                                                                   |
+| `launch.browser.mjs`        | The checks' own launch helper: a Chrome that fails to start is reported with what it wrote (D-126)                                                                                                        |
 
 ## Running them
 
@@ -31,7 +32,7 @@ npm run build
 PROMOBASE_CHROME=/path/to/chrome xvfb-run -a -s "-screen 0 1280x1024x24" npm run test:browser
 ```
 
-One file at a time: `node --test --test-reporter=spec tests/browser/reminders.browser.mjs`. Screenshots and downloads made along the way go to `browser-output/`, which git ignores; CI keeps it for 7 days when a check fails.
+One file at a time: `node --test --test-reporter=spec tests/browser/reminders.browser.mjs`. Screenshots and downloads made along the way go to `browser-output/`, which git ignores; CI keeps it for 7 days when a check fails. When Chrome fails to start, what it wrote until it was stopped is kept there as `chrome-launch-<port>.log`, and its last 30 lines are in the error. Chrome's helper processes can still write for a moment after that, so the very last lines may be missing.
 
 `PROMOBASE_DIST` points the checks at another build than `dist/`; `PROMOBASE_PYTHON` names another Python than `python3`.
 

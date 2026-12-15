@@ -6,9 +6,18 @@
 // (xvfb-run), because Chrome's permission dialog and the toolbar icon only
 // exist in a headed browser.
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 
 export const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
@@ -34,21 +43,23 @@ let nextPort = 9640 + (process.pid % 200) * 10;
 /**
  * Starts Chrome with the extension and a profile of its own, and waits for the
  * service worker. With `pinned`, PromoBase's button is on the toolbar.
+ * `startTimeout` is how long, in milliseconds, to wait for Chrome to answer on
+ * its DevTools port before the launch fails.
  */
-export async function launch({ pinned = true, profile, args = [] } = {}) {
+export async function launch({ pinned = true, profile, args = [], startTimeout = 20000 } = {}) {
   if (!existsSync(join(EXTENSION, 'manifest.json'))) {
     throw new Error(`No built extension in ${EXTENSION}: run npm run build first.`);
   }
   const userDataDir = profile ?? mkdtempSync(join(tmpdir(), 'promobase-profile-'));
-  if (pinned && profile === undefined) await pin(userDataDir);
-  const browser = await start(userDataDir, args);
+  if (pinned && profile === undefined) await pin(userDataDir, startTimeout);
+  const browser = await start(userDataDir, args, startTimeout);
   browser.ownsProfile = profile === undefined;
   return browser;
 }
 
 /** A first run creates the profile and tells us the extension's id; then it is pinned. */
-async function pin(userDataDir) {
-  const first = await start(userDataDir, []);
+async function pin(userDataDir, startTimeout) {
+  const first = await start(userDataDir, [], startTimeout);
   const { extId } = first;
   await first.close({ keepProfile: true });
   const path = join(userDataDir, 'Default', 'Preferences');
@@ -57,10 +68,31 @@ async function pin(userDataDir) {
   writeFileSync(path, JSON.stringify(prefs));
 }
 
-async function start(userDataDir, args) {
+/**
+ * Keeps the output of a Chrome that failed to start in OUTPUT, and returns its
+ * last lines for the error, so a failure on CI can be understood from the log.
+ */
+function chromeOutput(log, port) {
+  const text = existsSync(log) ? readFileSync(log, 'utf8') : '';
+  rmSync(log, { force: true });
+  mkdirSync(OUTPUT, { recursive: true });
+  const kept = join(OUTPUT, `chrome-launch-${port}.log`);
+  writeFileSync(kept, text);
+  const where = relative(process.cwd(), kept);
+  if (text.trim() === '') return ` Chrome wrote nothing (${where}).`;
+  const lines = text.trimEnd().split('\n').slice(-30);
+  return `\nWhat Chrome wrote last (all of it is in ${where}):\n${lines.join('\n')}`;
+}
+
+async function start(userDataDir, args, startTimeout) {
   const port = nextPort++;
+  const binary = chromePath();
+  // Chrome's own output goes to a file rather than nowhere, so that a launch
+  // that fails can say why (a launch on CI once timed out with nothing to go on).
+  const log = join(tmpdir(), `promobase-chrome-${process.pid}-${port}.log`);
+  const logFile = openSync(log, 'w');
   const chrome = spawn(
-    chromePath(),
+    binary,
     [
       '--no-sandbox',
       '--disable-gpu',
@@ -79,20 +111,53 @@ async function start(userDataDir, args) {
       ...args,
       'about:blank',
     ],
-    { stdio: 'ignore' },
+    { stdio: ['ignore', logFile, logFile] },
   );
+  closeSync(logFile);
+  let ended;
+  // Settles once Chrome has ended (or could not be run), after which nothing
+  // more can reach its output.
+  const gone = new Promise((done) => {
+    chrome.on('exit', (code, signal) => {
+      ended ??= signal ? `was ended by ${signal}` : `exited with code ${code}`;
+      done(true);
+    });
+    chrome.on('error', (error) => {
+      ended ??= `could not be run (${error.message})`;
+      done(true);
+    });
+  });
+  /**
+   * Stops Chrome, waits for it to end so that its output is complete (kill only
+   * sends the signal), and returns an error that says what it wrote.
+   */
+  const failed = async (reason) => {
+    chrome.kill('SIGKILL');
+    const stopped = await Promise.race([gone, sleep(5000).then(() => false)]);
+    const unsure = stopped
+      ? ''
+      : ' Chrome had not ended 5 s after it was stopped, so what it wrote may be incomplete.';
+    return new Error(`${reason}.${unsure}${chromeOutput(log, port)}`);
+  };
+  const started = Date.now();
   let wsUrl;
-  for (let i = 0; i < 100 && !wsUrl; i++) {
+  while (!wsUrl && !ended && Date.now() - started < startTimeout) {
     try {
-      wsUrl = (await (await fetch(`http://127.0.0.1:${port}/json/version`)).json())
-        .webSocketDebuggerUrl;
+      const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
+        signal: AbortSignal.timeout(1000),
+      });
+      wsUrl = (await response.json()).webSocketDebuggerUrl;
     } catch {
       await sleep(200);
     }
   }
   if (!wsUrl) {
-    chrome.kill('SIGKILL');
-    throw new Error('Chrome did not start');
+    const waited = Math.round((Date.now() - started) / 1000);
+    throw await failed(
+      ended
+        ? `Chrome did not start: it ${ended} after ${waited} s`
+        : `Chrome did not start: nothing answered on port ${port} within ${waited} s`,
+    );
   }
   const socket = new WebSocket(wsUrl);
   let id = 1;
@@ -136,7 +201,10 @@ async function start(userDataDir, args) {
     }
     throw new Error('the extension did not load');
   };
-  const worker = await findWorker();
+  const worker = await findWorker().catch(async (error) => {
+    socket.close();
+    throw await failed(`Chrome started, but ${error.message}`);
+  });
   const extId = new URL(worker.url).host;
 
   /** A page or worker to evaluate in and send commands to. */
@@ -200,6 +268,7 @@ async function start(userDataDir, args) {
       }
       await sleep(1000);
       chrome.kill('SIGKILL');
+      rmSync(log, { force: true });
       if (!keepProfile && browser.ownsProfile)
         rmSync(userDataDir, { recursive: true, force: true });
     },
