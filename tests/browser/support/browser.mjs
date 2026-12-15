@@ -43,21 +43,23 @@ let nextPort = 9640 + (process.pid % 200) * 10;
 /**
  * Starts Chrome with the extension and a profile of its own, and waits for the
  * service worker. With `pinned`, PromoBase's button is on the toolbar.
+ * `startTimeout` is how long, in milliseconds, to wait for Chrome to answer on
+ * its DevTools port before the launch fails.
  */
-export async function launch({ pinned = true, profile, args = [] } = {}) {
+export async function launch({ pinned = true, profile, args = [], startTimeout = 20000 } = {}) {
   if (!existsSync(join(EXTENSION, 'manifest.json'))) {
     throw new Error(`No built extension in ${EXTENSION}: run npm run build first.`);
   }
   const userDataDir = profile ?? mkdtempSync(join(tmpdir(), 'promobase-profile-'));
-  if (pinned && profile === undefined) await pin(userDataDir);
-  const browser = await start(userDataDir, args);
+  if (pinned && profile === undefined) await pin(userDataDir, startTimeout);
+  const browser = await start(userDataDir, args, startTimeout);
   browser.ownsProfile = profile === undefined;
   return browser;
 }
 
 /** A first run creates the profile and tells us the extension's id; then it is pinned. */
-async function pin(userDataDir) {
-  const first = await start(userDataDir, []);
+async function pin(userDataDir, startTimeout) {
+  const first = await start(userDataDir, [], startTimeout);
   const { extId } = first;
   await first.close({ keepProfile: true });
   const path = join(userDataDir, 'Default', 'Preferences');
@@ -82,7 +84,7 @@ function chromeOutput(log, port) {
   return `\nWhat Chrome wrote last (all of it is in ${where}):\n${lines.join('\n')}`;
 }
 
-async function start(userDataDir, args) {
+async function start(userDataDir, args, startTimeout) {
   const port = nextPort++;
   const binary = chromePath();
   // Chrome's own output goes to a file rather than nowhere, so that a launch
@@ -113,20 +115,33 @@ async function start(userDataDir, args) {
   );
   closeSync(logFile);
   let ended;
-  chrome.on('exit', (code, signal) => {
-    ended = signal ? `was ended by ${signal}` : `exited with code ${code}`;
+  // Settles once Chrome has ended (or could not be run), after which nothing
+  // more can reach its output.
+  const gone = new Promise((done) => {
+    chrome.on('exit', (code, signal) => {
+      ended ??= signal ? `was ended by ${signal}` : `exited with code ${code}`;
+      done(true);
+    });
+    chrome.on('error', (error) => {
+      ended ??= `could not be run (${error.message})`;
+      done(true);
+    });
   });
-  chrome.on('error', (error) => {
-    ended = `could not be run (${error.message})`;
-  });
-  /** Stops Chrome and returns an error that says what it wrote. */
-  const failed = (reason) => {
+  /**
+   * Stops Chrome, waits for it to end so that its output is complete (kill only
+   * sends the signal), and returns an error that says what it wrote.
+   */
+  const failed = async (reason) => {
     chrome.kill('SIGKILL');
-    return new Error(`${reason}.${chromeOutput(log, port)}`);
+    const stopped = await Promise.race([gone, sleep(5000).then(() => false)]);
+    const unsure = stopped
+      ? ''
+      : ' Chrome had not ended 5 s after it was stopped, so what it wrote may be incomplete.';
+    return new Error(`${reason}.${unsure}${chromeOutput(log, port)}`);
   };
   const started = Date.now();
   let wsUrl;
-  for (let i = 0; i < 100 && !wsUrl && !ended; i++) {
+  while (!wsUrl && !ended && Date.now() - started < startTimeout) {
     try {
       const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
         signal: AbortSignal.timeout(1000),
@@ -138,7 +153,7 @@ async function start(userDataDir, args) {
   }
   if (!wsUrl) {
     const waited = Math.round((Date.now() - started) / 1000);
-    throw failed(
+    throw await failed(
       ended
         ? `Chrome did not start: it ${ended} after ${waited} s`
         : `Chrome did not start: nothing answered on port ${port} within ${waited} s`,
@@ -186,9 +201,9 @@ async function start(userDataDir, args) {
     }
     throw new Error('the extension did not load');
   };
-  const worker = await findWorker().catch((error) => {
+  const worker = await findWorker().catch(async (error) => {
     socket.close();
-    throw failed(`Chrome started, but ${error.message}`);
+    throw await failed(`Chrome started, but ${error.message}`);
   });
   const extId = new URL(worker.url).host;
 
