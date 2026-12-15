@@ -2,7 +2,7 @@
 
 Published copy of the working log, kept in step with it in every pull request that adds or changes a decision. Day-to-day status notes are left out.
 
-Amends [PRD v0.3](PromoBase_Product_Requirements_Document_v0.3.pdf) (8 Oct 2026). Where this log and the PRD disagree, this log wins until the PRD is revised.
+Amended [PRD v0.3](PromoBase_Product_Requirements_Document_v0.3.pdf) (8 Oct 2026) until [PRD v0.4](PromoBase_Product_Requirements_Document_v0.4.pdf) (11 Nov 2026, D-132) took its decisions in; it now amends v0.4. Where this log and the PRD disagree, this log wins.
 Status values: Decided / Proposed (default unless the owner objects) / Open (needs spike or owner input).
 
 ## 2026-10-08 - PRD review outcomes
